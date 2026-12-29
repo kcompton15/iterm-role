@@ -4,9 +4,7 @@ Name, color and add backgrounds to your iTerm2 tabs from the command line.
 
 I usually have a pile of iTerm tabs open with Claude or Codex running in them, and they all look the same. `role` puts a big label on a tab and changes its color and background, so you can tell which one is planning, which one is reviewing, and which one you forgot about.
 
-[![Watch the 28 second demo](demo/poster.jpg)](demo/role-demo.mp4)
-
-[Watch the 28 second demo](demo/role-demo.mp4)
+https://github.com/user-attachments/assets/0603a431-26f3-4538-b14e-e4422947167f
 
 ```sh
 role review                     # just a label
