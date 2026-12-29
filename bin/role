@@ -1,0 +1,745 @@
+#!/usr/bin/env python3
+import base64
+import colorsys
+import functools
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+RESET_WORDS = ("off", "default")
+
+# hue, saturation, lightness
+COLORS = {
+    "red":     (2,   0.78, 0.40),
+    "crimson": (348, 0.75, 0.40),
+    "maroon":  (350, 0.70, 0.24),
+    "orange":  (24,  0.85, 0.40),
+    "gold":    (42,  0.85, 0.40),
+    "yellow":  (52,  0.85, 0.40),
+    "olive":   (62,  0.55, 0.26),
+    "lime":    (84,  0.75, 0.40),
+    "green":   (135, 0.70, 0.40),
+    "teal":    (176, 0.80, 0.40),
+    "cyan":    (192, 0.85, 0.40),
+    "blue":    (214, 0.80, 0.40),
+    "navy":    (226, 0.70, 0.24),
+    "indigo":  (248, 0.65, 0.40),
+    "purple":  (274, 0.70, 0.40),
+    "magenta": (312, 0.75, 0.40),
+    "pink":    (334, 0.75, 0.40),
+    "brown":   (24,  0.50, 0.24),
+    "tan":     (32,  0.40, 0.36),
+    "slate":   (212, 0.30, 0.34),
+    "gray":    (210, 0.06, 0.30),
+    "silver":  (210, 0.08, 0.40),
+    "black":   (0,   0.00, 0.07),
+    "white":   (40,  0.12, 0.95),
+}
+ALIASES = {
+    "grey": "gray", "aqua": "cyan", "violet": "purple", "fuchsia": "magenta",
+    "rose": "pink", "beige": "tan", "charcoal": "gray", "mustard": "yellow",
+}
+
+PROFILE_MAX_AGE_DAYS = 14
+PROFILE_DIR = os.path.expanduser("~/Library/Application Support/iTerm2/DynamicProfiles")
+STAGING_DIR = os.path.expanduser("~/.cache/role")
+BG_DIR = os.path.expanduser(os.environ.get("ROLE_BG_DIR", "~/.local/share/role/backgrounds"))
+CONFIG_DIR = os.path.expanduser("~/.config/role")
+USER_COLORS = os.path.join(CONFIG_DIR, "colors")
+USER_BG_DIR = os.path.join(CONFIG_DIR, "backgrounds")
+DEFAULT_BLEND = 0.54
+FILL = 2
+PARENT_PROFILE = os.environ.get("ROLE_PROFILE", "Default")
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".heic", ".webp", ".gif", ".tif", ".tiff"}
+NO_IMAGE = ("none", "plain", "noimage")
+RESERVED = NO_IMAGE + ("add", "remove")
+HEX = re.compile(r"#?([0-9a-fA-F]{6})")
+THUMB_DIR = os.path.join(STAGING_DIR, "thumbs")
+LIGHT_FG = (0.988, 0.988, 0.980)
+DARK_FG = (0.10, 0.10, 0.11)
+MIN_TEXT_CONTRAST = 4.8
+LIGHT_BG_ANSI = [
+    "1a1a1a", "b42a1e", "2a7a1e", "8a6a00", "1f55b4", "8a2ea0", "13788a", "5a5a5a",
+    "6e6e6e", "d0402e", "3a8f2a", "9a7a00", "2f6fd0", "a23cb8", "1a8fa0", "2a2a2a",
+]
+
+
+def die(msg):
+    print(f"role: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def read_pairs(path):
+    pairs = {}
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return pairs
+    for number, line in enumerate(lines, 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        name, sep, value = (part.strip() for part in line.partition("="))
+        if not (name and sep and value):
+            print(f"role: skipping line {number} of {path}, it should look like: name = value", file=sys.stderr)
+            continue
+        pairs[name.lower()] = value
+    return pairs
+
+
+def builtin_color(arg):
+    key = ALIASES.get(arg.lower(), arg.lower())
+    if key in COLORS:
+        h, s, l = COLORS[key]
+        rgb = colorsys.hls_to_rgb(h / 360, l, s)
+        while l < 0.6 and l > 0.05 and contrast(rgb, LIGHT_FG) < MIN_TEXT_CONTRAST:
+            l -= 0.01
+            rgb = colorsys.hls_to_rgb(h / 360, l, s)
+        return key, rgb
+    m = HEX.fullmatch(arg)
+    if m:
+        hexv = m.group(1).lower()
+        return hexv, readable(tuple(int(hexv[i:i + 2], 16) / 255 for i in (0, 2, 4)))
+    return None, None
+
+
+def readable(rgb):
+    # neither light nor dark text reads well on a mid-tone, so nudge it
+    h, l, s = colorsys.rgb_to_hls(*rgb)
+    step = 0.01 if contrast(rgb, DARK_FG) > contrast(rgb, LIGHT_FG) else -0.01
+    while max(contrast(rgb, DARK_FG), contrast(rgb, LIGHT_FG)) < MIN_TEXT_CONTRAST:
+        l += step
+        rgb = colorsys.hls_to_rgb(h, l, s)
+    return rgb
+
+
+@functools.lru_cache(maxsize=None)
+def my_colors():
+    return read_pairs(USER_COLORS)
+
+
+def resolve_color(arg):
+    mine = my_colors()
+    key = arg.lower()
+    if key not in mine:
+        key = ALIASES.get(key, key)
+    if key not in mine:
+        return builtin_color(arg)
+    rgb = builtin_color(mine[key])[1]
+    if rgb is None:
+        die(f"'{key}' in {USER_COLORS} is set to '{mine[key]}', which isn't a color. Try a hex like #0b3d5c.")
+    return key, rgb
+
+
+def images_in(folder):
+    found = {}
+    try:
+        files = sorted(os.listdir(folder))
+    except FileNotFoundError:
+        return found
+    for fname in files:
+        stem, ext = os.path.splitext(fname)
+        if not stem.startswith(".") and ext.lower() in IMAGE_EXTS:
+            found.setdefault(stem.lower(), os.path.join(folder, fname))
+    return found
+
+
+def backgrounds():
+    return {**images_in(BG_DIR), **images_in(USER_BG_DIR)}
+
+
+def descriptions(found):
+    bundled = read_pairs(os.path.join(BG_DIR, "descriptions.txt"))
+    about = {}
+    for name, path in found.items():
+        mine = os.path.dirname(path) == USER_BG_DIR
+        about[name] = "yours" if mine else bundled.get(name, "")
+    return about
+
+
+def resolve_bg(arg):
+    key = arg.lower()
+    if key in NO_IMAGE:
+        return "none", ""
+    found = backgrounds()
+    return (key, found[key]) if key in found else (None, None)
+
+
+def check_new_name(name):
+    if not re.fullmatch(r"\w[\w-]*", name):
+        die(f"'{name}' won't work as a name. Use letters, numbers, dashes and underscores.")
+    if name in RESERVED:
+        die(f"'{name}' already means something to role. Pick another name.")
+    if HEX.fullmatch(name):
+        die(f"'{name}' reads as a hex color. Pick another name.")
+
+
+def add_color(name, value, force):
+    name = name.lower()
+    check_new_name(name)
+    if builtin_color(value)[1] is None:
+        die(f"'{value}' isn't a color. Use a hex like \"#0b3d5c\" (with the quotes) or a name from `role colors`.")
+    if name in backgrounds():
+        die(f"there's already a background called '{name}'. Pick another name.")
+    if name in my_colors() and not force:
+        die(f"you already have a color called '{name}'. Add --force to replace it.")
+    write_color(name, f"{name} = {value}")
+    print(f"added {name} {swatch(resolve_color(name)[1], value)} Try it: role test {name}")
+
+
+def remove_color(name):
+    name = name.lower()
+    if name not in my_colors():
+        die(f"you haven't added a color called '{name}'. Only your own can be removed.")
+    write_color(name, None)
+    print(f"removed {name}")
+
+
+def write_color(name, new_line):
+    try:
+        with open(USER_COLORS) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    lines = [l for l in lines if l.partition("=")[0].strip().lower() != name]
+    if new_line:
+        lines.append(new_line)
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(USER_COLORS, "w") as f:
+        f.write("".join(l + "\n" for l in lines))
+    my_colors.cache_clear()
+
+
+def add_background(name, source, force):
+    name = name.lower()
+    check_new_name(name)
+    source = os.path.expanduser(source)
+    ext = os.path.splitext(source)[1].lower()
+    if not os.path.isfile(source):
+        die(f"no file at {source}")
+    if ext not in IMAGE_EXTS or not re.search(r"pixelWidth: \d", run(["sips", "-g", "pixelWidth", source]).stdout):
+        die(f"{source} isn't a picture role can read. It takes {', '.join(sorted(e[1:] for e in IMAGE_EXTS))}.")
+    if resolve_color(name)[0]:
+        die(f"there's already a color called '{name}'. Pick another name.")
+    old = user_images(name)
+    if old and not force:
+        die(f"you already have a background called '{name}'. Add --force to replace it.")
+    os.makedirs(USER_BG_DIR, exist_ok=True)
+    staged = os.path.join(USER_BG_DIR, f".adding-{name}{ext}")
+    shutil.copyfile(source, staged)
+    for path in old:
+        os.remove(path)
+    os.replace(staged, os.path.join(USER_BG_DIR, name + ext))
+    print(f"added {name}. Try it: role test {name}")
+
+
+def remove_background(name):
+    name = name.lower()
+    old = user_images(name)
+    if not old:
+        die(f"you haven't added a background called '{name}'. Only your own can be removed.")
+    for path in old:
+        os.remove(path)
+    print(f"removed {name}")
+
+
+def user_images(name):
+    try:
+        files = os.listdir(USER_BG_DIR)
+    except FileNotFoundError:
+        return []
+    found = []
+    for fname in files:
+        stem, ext = os.path.splitext(fname)
+        if stem.lower() == name and ext.lower() in IMAGE_EXTS:
+            found.append(os.path.join(USER_BG_DIR, fname))
+    return found
+
+
+def edit_colors(args, force):
+    if args[0] == "add" and len(args) == 3:
+        add_color(args[1], args[2], force)
+    elif args[0] == "remove" and len(args) == 2:
+        remove_color(args[1])
+    else:
+        die('usage: role colors add <name> "#0b3d5c" [--force]\n'
+            "             role colors remove <name>")
+
+
+def edit_backgrounds(args, force):
+    if args[0] == "add" and len(args) == 3:
+        add_background(args[1], args[2], force)
+    elif args[0] == "remove" and len(args) == 2:
+        remove_background(args[1])
+    else:
+        die("usage: role backgrounds add <name> ~/Pictures/beach.jpg [--force]\n"
+            "             role backgrounds remove <name>")
+
+
+def luminance(rgb):
+    def lin(c):
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = (lin(c) for c in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(a, b):
+    hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+# opposites on the painter's wheel (RYB) look better than RGB ones
+RYB_ANCHORS = [(0, 0), (30, 60), (60, 120), (120, 180), (240, 240), (280, 300), (360, 360)]
+NEUTRAL_ACCENT_HUE = 38
+BADGE_SAT = 1.0
+BADGE_ALPHA = 0.92
+LIGHT_BG_BLEND = 0.12
+BADGE_MIN_CONTRAST = 3.5
+
+
+def remap(x, pairs):
+    for (a0, b0), (a1, b1) in zip(pairs, pairs[1:]):
+        if a0 <= x <= a1:
+            return b0 + (x - a0) / (a1 - a0) * (b1 - b0)
+    return x
+
+
+def complement_hue(h_deg):
+    ryb = remap(h_deg % 360, RYB_ANCHORS)
+    back = [(b, a) for a, b in RYB_ANCHORS]
+    return remap((ryb + 180) % 360, back)
+
+
+def badge_color(bg, hue, light_bg):
+    steps = [0.34 - i * 0.02 for i in range(0, 14)] if light_bg else [0.64 + i * 0.02 for i in range(0, 16)]
+    best, best_score = None, -1.0
+    for off in (0, 25, -25, 50, -50, 75, -75, 100, -100, 125, -125):
+        pick = None
+        for l in steps:
+            rgb = colorsys.hls_to_rgb(((hue + off) % 360) / 360, l, BADGE_SAT)
+            if contrast(rgb, bg) >= BADGE_MIN_CONTRAST:
+                pick = rgb
+                break
+        if pick is None:
+            continue
+        score = (max(pick) - min(pick)) - abs(off) / 600
+        if score > best_score:
+            best, best_score = pick, score
+    return best or colorsys.hls_to_rgb(hue / 360, steps[-1], BADGE_SAT)
+
+
+def scheme(bg):
+    h, bg_l, s = colorsys.rgb_to_hls(*bg)
+    light = contrast(bg, DARK_FG) > contrast(bg, LIGHT_FG)
+    accent = NEUTRAL_ACCENT_HUE if s < 0.10 else complement_hue(h * 360)
+    if light:
+        tab = colorsys.hls_to_rgb(h, 0.78, min(s, 0.30))
+    else:
+        tab = colorsys.hls_to_rgb(h, min(bg_l + 0.16, 0.60), s)
+    return {"bg": bg, "fg": DARK_FG if light else LIGHT_FG, "tab": tab, "badge": badge_color(bg, accent, light)}
+
+
+def color_dict(rgb, alpha=1.0):
+    r, g, b = rgb
+    return {"Red Component": r, "Green Component": g, "Blue Component": b,
+            "Alpha Component": alpha, "Color Space": "sRGB"}
+
+
+def for_each_mode(profile, key, value):
+    for suffix in ("", " (Dark)", " (Light)"):
+        profile[key + suffix] = value
+
+
+def build_profile(parent, label, key, sch, bg_path):
+    p = {
+        "Name": f"{parent} ({label})",
+        "Guid": f"role-color-{parent}-{key}",
+        "Dynamic Profile Parent Name": parent,
+        "Tags": ["role colors"],
+        "Allow Title Setting": False,
+        "Title Components": 1,
+    }
+    if sch:
+        for_each_mode(p, "Background Color", color_dict(sch["bg"]))
+        for_each_mode(p, "Tab Color", color_dict(sch["tab"]))
+        for_each_mode(p, "Use Tab Color", True)
+        for_each_mode(p, "Badge Color", color_dict(sch["badge"], BADGE_ALPHA))
+        p["Badge Font"] = "Helvetica-Bold"
+        p["Badge Max Width"] = 0.35
+        p["Badge Max Height"] = 0.16
+        p["Badge Top Margin"] = 8
+        p["Badge Right Margin"] = 12
+        if sch["fg"] == DARK_FG:
+            for k, rgb in (("Foreground Color", DARK_FG), ("Bold Color", DARK_FG),
+                           ("Cursor Color", DARK_FG), ("Cursor Text Color", LIGHT_FG),
+                           ("Selection Color", (0.70, 0.84, 1.0)),
+                           ("Selected Text Color", DARK_FG)):
+                for_each_mode(p, k, color_dict(rgb))
+            for i, hexv in enumerate(LIGHT_BG_ANSI):
+                rgb = tuple(int(hexv[j:j + 2], 16) / 255 for j in (0, 2, 4))
+                for_each_mode(p, f"Ansi {i} Color", color_dict(rgb))
+            p["Background Image Location"] = ""
+            p["Blend"] = LIGHT_BG_BLEND
+    if bg_path is not None:
+        p["Background Image Location"] = bg_path
+    if bg_path:
+        p["Background Image Mode"] = FILL
+        p.setdefault("Blend", blend())
+    return p
+
+
+def blend():
+    raw = os.environ.get("ROLE_BLEND")
+    if not raw:
+        return DEFAULT_BLEND
+    try:
+        value = float(raw)
+    except ValueError:
+        value = -1
+    if not 0 <= value <= 1:
+        die(f"ROLE_BLEND is '{raw}', but it has to be a number from 0 to 1.")
+    return value
+
+
+def ensure_profile(parent, label, key, sch, bg_path):
+    path = os.path.join(PROFILE_DIR, f"role-color-{parent}-{key}.json")
+    body = json.dumps({"Profiles": [build_profile(parent, label, key, sch, bg_path)]}, indent=2)
+    try:
+        with open(path) as f:
+            if f.read() == body:
+                os.utime(path)
+                return False
+    except FileNotFoundError:
+        pass
+    os.makedirs(PROFILE_DIR, exist_ok=True)
+    os.makedirs(STAGING_DIR, exist_ok=True)
+    tmp = os.path.join(STAGING_DIR, os.path.basename(path))
+    with open(tmp, "w") as f:
+        f.write(body)
+    os.replace(tmp, path)
+    return True
+
+
+def prune_profiles():
+    cutoff = time.time() - PROFILE_MAX_AGE_DAYS * 86400
+    try:
+        names = os.listdir(PROFILE_DIR)
+    except FileNotFoundError:
+        return
+    for fname in names:
+        if not (fname.startswith("role-color-") and fname.endswith(".json")):
+            continue
+        path = os.path.join(PROFILE_DIR, fname)
+        try:
+            if os.stat(path).st_mtime < cutoff:
+                os.remove(path)
+        except OSError as e:
+            print(f"role: couldn't prune {fname}: {e}", file=sys.stderr)
+
+
+NAME_SESSION_SCRIPT = """
+on run argv
+  set wanted to item 1 of argv
+  set label to item 2 of argv
+  tell application "iTerm2"
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if tty of s is wanted then
+            set name of s to label
+            return "ok"
+          end if
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  return "missing"
+end run
+"""
+
+
+def name_session(tty, label):
+    try:
+        result = subprocess.run(["osascript", "-", tty, label], input=NAME_SESSION_SCRIPT,
+                                capture_output=True, text=True, timeout=5, check=False)
+    except subprocess.TimeoutExpired:
+        print("role: iTerm didn't answer in 5s, so the tab title wasn't set. Is a dialog open?", file=sys.stderr)
+        return
+    if result.returncode != 0 or result.stdout.strip() != "ok":
+        print(f"role: couldn't set the tab title: {(result.stderr or result.stdout).strip()}", file=sys.stderr)
+
+
+SHARED_CODEX_SERVER = re.compile(r"(\S*/)?codex(\s+-c\s+\S+)*\s+app-server(\s|$)")
+FOCUSED_TTY_SCRIPT = 'tell application "iTerm2" to get tty of current session of current window'
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, check=False, **kw)
+
+
+def ttys_running_codex():
+    found = {}
+    for line in run(["ps", "-axo", "tty=,command="]).stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0] != "??" and re.match(r"(\S*/)?codex(\s|$)", parts[1]):
+            found["/dev/" + parts[0]] = parts[1]
+    return found
+
+
+def codex_tab():
+    # codex runs every tab's commands through one server, so there's no tty to follow
+    codex = ttys_running_codex()
+    thread = os.environ.get("CODEX_THREAD_ID")
+    if thread:
+        for tty, cmd in codex.items():
+            if thread in cmd:
+                return tty
+    try:
+        focused = run(["osascript", "-e", FOCUSED_TTY_SCRIPT], timeout=5).stdout.strip()
+    except subprocess.TimeoutExpired:
+        focused = ""
+    if focused in codex:
+        return focused
+    die("can't tell which Codex tab this came from. Click into the one you want and run it again.")
+
+
+def find_tty():
+    pid = os.getpid()
+    while pid > 1:
+        parts = run(["ps", "-o", "tty=,ppid=,command=", "-p", str(pid)]).stdout.split(None, 2)
+        if len(parts) < 2:
+            return None
+        tty, ppid = parts[0], parts[1]
+        command = parts[2] if len(parts) == 3 else ""
+        if SHARED_CODEX_SERVER.match(command):
+            return codex_tab()
+        if tty != "??":
+            return "/dev/" + tty
+        pid = int(ppid)
+    return None
+
+
+def hexstr(rgb):
+    return "#" + "".join(f"{round(c * 255):02x}" for c in rgb)
+
+
+def swatch(rgb, text):
+    r, g, b = (round(c * 255) for c in rgb)
+    return f"\033[48;2;{r};{g};{b}m {text} \033[0m"
+
+
+def list_colors():
+    mine = my_colors()
+    names = [n for n in COLORS if n not in mine] + list(mine)
+    width = max(8, *map(len, names))
+    for name in names:
+        sch = scheme(resolve_color(name)[1])
+        bg_label = hexstr(sch["bg"])
+        print(f"{name:{width}} {swatch(sch['bg'], bg_label)}{swatch(sch['tab'], 'tab')}"
+              f"{swatch(sch['badge'], 'badge')}  text contrast {contrast(sch['bg'], sch['fg']):.1f}"
+              f"{'  (yours)' if name in mine else ''}")
+    print("aliases: " + ", ".join(f"{a}={c}" for a, c in ALIASES.items()))
+    print('or any hex, like "#2a4d6e"')
+    print('add your own: role colors add ocean "#0b3d5c"')
+
+
+USAGE = """usage: role <title> [color] [background]
+
+The title is any text. It becomes the badge and the tab title.
+Add a color and/or a background picture to restyle the session. Order doesn't matter.
+`role off` puts the session back to normal.
+
+colors:      role colors        (or any hex, like "#2a4d6e")
+backgrounds: role backgrounds   (thumbnails; add a name for a big preview, or --plain)
+list:        role list          (colors and backgrounds, as text)
+
+make it yours:
+        role colors add ocean "#0b3d5c"
+        role backgrounds add beach ~/Pictures/beach.jpg
+        role colors remove ocean      (works for backgrounds too)
+
+e.g.    role review purple
+        role "fix the login bug" teal ember
+        role plan gilded
+        role qa red cathedral
+        rr blue abyss
+        ai plan teal claude"""
+
+
+def can_show_images():
+    iterm = os.environ.get("TERM_PROGRAM") == "iTerm.app" or os.environ.get("LC_TERMINAL") == "iTerm2"
+    return iterm and sys.stdout.isatty() and not os.environ.get("TMUX")
+
+
+def thumbnail(path, size):
+    base = os.path.basename(path)
+    out = os.path.join(THUMB_DIR, f"{size}-{int(os.stat(path).st_mtime_ns)}-{base}.png")
+    if os.path.exists(out):
+        return out
+    os.makedirs(THUMB_DIR, exist_ok=True)
+    for old in os.listdir(THUMB_DIR):
+        if old.startswith(f"{size}-") and old.endswith(f"-{base}.png"):
+            os.remove(os.path.join(THUMB_DIR, old))
+    result = subprocess.run(["sips", "-s", "format", "png", "-Z", str(size), path, "--out", out],
+                            capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        print(f"role: couldn't make a thumbnail of {base}: {result.stderr.strip()}", file=sys.stderr)
+        return None
+    return out
+
+
+def inline_image(path, rows, cols=None):
+    with open(path, "rb") as f:
+        data = base64.b64encode(f.read()).decode()
+    size = f"height={rows}" + (f";width={cols}" if cols else "")
+    return f"\033]1337;File=inline=1;{size};preserveAspectRatio=1:{data}\a"
+
+
+def list_backgrounds(pictures=None):
+    found = backgrounds()
+    if not found:
+        print("no pictures yet. Add one: role backgrounds add beach ~/Pictures/beach.jpg")
+        return
+    if pictures is None:
+        pictures = can_show_images()
+    width = min(max(len(s) for s in found), 30) + 2
+    about = descriptions(found)
+    for short, path in sorted(found.items()):
+        thumb = thumbnail(path, 240) if pictures else None
+        if thumb:
+            print(f"{inline_image(thumb, 3, 10)}  {short}")
+        else:
+            print(f"  {short:{width}}{about[short]:36}{os.path.basename(path)}")
+    print(f"  {'none':{width}}no image" if not pictures else f"{'':12}none  (no image)")
+    print("preview one big: role backgrounds <name>")
+    print("add your own: role backgrounds add beach ~/Pictures/beach.jpg")
+
+
+def preview_background(arg):
+    name, path = resolve_bg(arg)
+    if not name:
+        die(f"no background called '{arg}'. Run `role backgrounds` to see them.")
+    if not path:
+        print("none: no background image, just the color.")
+        return
+    print(f"{name}  ({path})")
+    if not can_show_images():
+        print("(this terminal can't show pictures inline, so here's the path instead)")
+        return
+    thumb = thumbnail(path, 1200)
+    if thumb:
+        print(inline_image(thumb, 18))
+    print(f"use it: role <role> [color] {name}")
+
+
+COMBOS = """you don't need all three. Only the title is required, and it goes first:
+  role review               just a title, default look
+  role review teal          title + color
+  role review gilded        title + background
+  role review teal gilded   all three (color and background in either order)
+a color or background on its own is read as the title: `role teal` names the session "teal"."""
+
+
+def list_roles():
+    print("usage: role <title> [color] [background]   (`role off` resets)")
+    print()
+    print(COMBOS)
+    print()
+    print("colors:")
+    list_colors()
+    print()
+    print("backgrounds:")
+    list_backgrounds(pictures=False)
+
+
+def main(argv):
+    if not argv:
+        print(USAGE, file=sys.stderr)
+        return 1
+    if argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    if argv[0] in ("list", "ls"):
+        list_roles()
+        return 0
+    if argv[0] == "colors":
+        rest = [a for a in argv[1:] if a != "--force"]
+        if rest and rest[0] in ("add", "remove"):
+            edit_colors(rest, "--force" in argv)
+        else:
+            list_colors()
+        return 0
+    if argv[0] in ("backgrounds", "bgs", "bg"):
+        rest = [a for a in argv[1:] if a != "--force"]
+        if rest and rest[0] in ("add", "remove"):
+            edit_backgrounds(rest, "--force" in argv)
+        elif rest[:1] == ["--plain"]:
+            list_backgrounds(pictures=False)
+        elif rest:
+            preview_background(rest[0])
+        else:
+            list_backgrounds()
+        return 0
+    if argv[0] == "--complete":
+        mine = my_colors()
+        for name in {**COLORS, **mine}:
+            print(f"color\t{name}\t{'yours' if name in mine else ''}")
+        for name in ALIASES:
+            print(f"alias\t{name}\t{ALIASES[name]}")
+        for name, about in sorted(descriptions(backgrounds()).items()):
+            print(f"background\t{name}\t{about}")
+        print("background\tnone\tno image")
+        return 0
+    if argv[0] == "--is-color":
+        return 0 if len(argv) == 2 and resolve_color(argv[1])[0] else 1
+    if argv[0] == "--is-style":
+        return 0 if len(argv) == 2 and (resolve_color(argv[1])[0] or resolve_bg(argv[1])[0]) else 1
+
+    title = argv[0].strip()
+    if not title:
+        die("give me some text for the badge, like: role review purple")
+    reset = title.lower() in RESET_WORDS and len(argv) == 1
+    badge = None if reset else title
+    profile = PARENT_PROFILE
+
+    color_name = bg_name = None
+    sch = bg_path = None
+    for arg in argv[1:]:
+        name, rgb = resolve_color(arg)
+        if name and not color_name:
+            color_name, sch = name, scheme(rgb)
+            continue
+        name, path = resolve_bg(arg)
+        if name and not bg_name:
+            bg_name, bg_path = name, path
+            continue
+        if name or resolve_color(arg)[0]:
+            die(f"'{arg}' doubles up. One color and one background at most.")
+        die(f"no idea what '{arg}' is. It isn't a color (`role colors`) or a background (`role backgrounds`).")
+
+    parts = [n for n in (color_name, bg_name) if n]
+    if not reset:
+        label = ", ".join(parts) or "titled"
+        key = "-".join(parts) or "titled"
+        if ensure_profile(profile, label, key, sch, bg_path):
+            time.sleep(0.8)
+        profile = f"{profile} ({label})"
+
+    prune_profiles()
+    tty = find_tty()
+    if not tty:
+        die("no tty found")
+    with open(tty, "w") as f:
+        f.write(f"\033]1337;SetProfile={profile}\a")
+        f.write(f"\033]1337;SetBadgeFormat={base64.b64encode((badge or '').encode()).decode()}\a")
+    if not reset:
+        name_session(tty, title)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

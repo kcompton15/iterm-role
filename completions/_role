@@ -1,0 +1,72 @@
+#compdef role ai
+
+_role_styles() {
+  local -a colors aliases bgs
+  local kind name desc
+  while IFS=$'\t' read -r kind name desc; do
+    case $kind in
+      color) colors+=("$name${desc:+:$desc}") ;;
+      alias) aliases+=("$name:alias for $desc") ;;
+      background) bgs+=("$name:${desc:-background}") ;;
+    esac
+  done < <(role --complete 2>/dev/null)
+  _describe -t colors 'color' colors
+  _describe -t aliases 'color alias' aliases
+  _describe -t backgrounds 'background' bgs
+}
+
+_role() {
+  if (( CURRENT == 2 )); then
+    local -a first
+    first=(
+      'off:reset this session'
+      'list:colors and backgrounds as text'
+      'colors:color swatches'
+      'backgrounds:background thumbnails'
+      'help:usage'
+    )
+    _describe -t commands 'subcommand (or type any title)' first
+    return
+  fi
+  if [[ $words[2] == (colors|backgrounds|bgs|bg) ]]; then
+    local kind=background
+    [[ $words[2] == colors ]] && kind=color
+    local -a names actions
+    if (( CURRENT == 3 )); then
+      actions=("add:add your own $kind" "remove:remove one you added")
+      _describe -t actions 'action' actions
+      [[ $kind == color ]] && return
+      names=(${(f)"$(role --complete 2>/dev/null | awk -F'\t' '$1=="background"{print $2}')"})
+      _describe -t backgrounds 'background' names
+    elif [[ $words[3] == remove ]] && (( CURRENT == 4 )); then
+      names=(${(f)"$(role --complete 2>/dev/null | awk -F'\t' -v k=$kind '$1==k && $3=="yours"{print $2}')"})
+      _describe -t names "your ${kind}s" names
+    elif [[ $words[3] == add ]] && (( CURRENT == 4 )); then
+      _message 'new name'
+    elif [[ $words[3] == add ]] && (( CURRENT == 5 )); then
+      if [[ $kind == background ]]; then
+        _files
+      else
+        _message 'hex color, like "#0b3d5c"'
+      fi
+    fi
+    return
+  fi
+  [[ $words[2] == (off|default|list|ls|help) ]] && return
+  _role_styles
+}
+
+_ai() {
+  if (( CURRENT == 2 )); then
+    _message 'role title'
+  elif (( CURRENT <= 4 )); then
+    _role_styles
+  else
+    _command_names -e
+  fi
+}
+
+case $service in
+  ai) _ai "$@" ;;
+  *) _role "$@" ;;
+esac

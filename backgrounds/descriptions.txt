@@ -1,0 +1,14 @@
+abyss = sunken ship and jellyfish
+blueprint = steel-blue drafting on a grid
+cathedral = red stained-glass window
+desert = orange rock arch at night
+eclipse = blue eclipse over a planet
+ember = lava glowing through black rock
+fog = misty cliffs over a dark sea
+gatsby = gold art-deco fans
+gilded = black lacquer, cracked gold veins
+matrix = green circuits and fiber strands
+neon = pink and violet lights, wet alley
+northern-lights = green aurora over dark water
+obsidian = purple-edged black glass
+smoke = grey mist over ink-black hills
